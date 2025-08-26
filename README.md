@@ -1,77 +1,101 @@
 
 
-# Multimodal Chat Assistant for Visual Understanding
+# Multimodal Chat Assistant with Dual Analysis Pipelines
 
 ## 1. Project Overview
 
-This project implements a sophisticated, multi-turn chat assistant capable of visual understanding from video inputs. The system processes a video, performs a two-stage AI analysis to identify and summarize notable events (including anomalies or guideline violations), and then exposes this analysis through a conversational API. Users can ask detailed, context-aware questions about the video content, and the assistant will provide factual answers based exclusively on the generated analysis.
+This project implements a sophisticated, multi-turn chat assistant capable of deep visual understanding from video inputs. The system features a unique **dual-pipeline architecture**, allowing video analysis to be performed by either a powerful **proprietary LLM (OpenAI/Azure)** or a fully **open-source stack (BLIP + YOLOv8)**.
 
-The architecture is designed to be modular and performant, using configurable frame sampling to efficiently handle videos of varying lengths and frame rates. The core of the system is built on a powerful Vision-Language Model (VLM) accessed via a provider-agnostic API client, making it adaptable to both commercial (Azure, OpenAI) and future open-source models.
+Regardless of the engine chosen, the system processes a video, performs an analysis to identify and summarize events, and saves a structured JSON report. This report then serves as the knowledge base for a conversational API, where users can ask detailed, context-aware questions about the video content. The chatbot intelligently retrieves relevant context from the analysis to provide factual, multi-turn responses.
+
+This dual-engine approach not only fulfills the core requirements but also provides a robust platform for benchmarking, cost management, and offline deployment.
 
 ## 2. System Architecture
 
-The system is composed of two primary workflows: **Video Analysis** and **Conversational Chat**, orchestrated by a FastAPI backend.
+The system is designed around a central FastAPI backend that orchestrates two distinct analysis pipelines and a unified chat interface.
 
 ```
-+-----------------------------+
-|        User / Client        |
-+--------------+--------------+
-               |
-               ▼
-+-----------------------------+
-|    FastAPI Backend (main.py)    |
-|  [ /analyse-video | /chat ]  |
-+--------------+--------------+
-               |
-+--------------------------------v---------------------------------+
-|               Video Analysis Workflow                              |
-|                                                                    |
-|  [VideoAnalyzer] -> Samples frames from video file                 |
-|        |                                                           |
-|        v                                                           |
-|  [LLMProcessor] -> STAGE 1: Captions each frame (via LLMClient)    |
-|        |                                                           |
-|        v                                                           |
-|  [LLMProcessor] -> STAGE 2: Analyzes full timeline for events      |
-|        |                                                           |
-|        v                                                           |
-|  [JSON Report] -> Saves detailed analysis to event_analysis/*.json |
++---------------------------+
+|      User / Client        |
++-------------+-------------+
+              |
+              ▼
++---------------------------+
+| FastAPI Backend (main.py) |
+|   /analyse-video          |  &lt;-- OpenAI Pipeline
+|   /analyse-video-open-source |  &lt;-- Open-Source Pipeline
+|   /chat                   |  &lt;-- Unified Chat Interface
++-------------+-------------+
+              |
++-------------+------------------------------------------------+
+|                                                              |
+▼                                                              ▼
++-----------------------------+      +-----------------------------------------+
+|    OpenAI Analysis Pipeline     |      |       Open-Source Analysis Pipeline       |
+|    (video_analyzer.py)        |      |  (video_analyser_open_source.py)      |
+|                             |      |                                         |
+| 1. [VideoAnalyzer]          |      | 1. [VideoAnalyzer] Samples frames in    |
+|    Samples frames.          |      |    time windows (e.g., every 0.5s).   |
+|                             |      |                                         |
+| 2. [LLMProcessor]           |      | 2. For each frame, gets a base caption  |
+|    - Stage 1: Captions frames.|      |    from a **BLIP** model.               |
+|    - Stage 2: Analyzes full   |      |                                         |
+|      timeline for events.     |      | 3. Also detects objects with counts     |
+|                             |      |    using a **YOLOv8** model.            |
+| 3. [LLMClient]              |      |                                         |
+|    Communicates with API.   |      | 4. **Boosts** the BLIP caption by         |
+|                             |      |    appending detected YOLO object names.|
+|                             |      |                                         |
+| 4. Saves detailed JSON report.|      | 5. Saves a windowed JSON report.        |
++-------------+---------------+      +----------------------+------------------+
+              |                                              |
+              +-----------------------+----------------------+
+                                      |
+                                      ▼
+                      +-----------------------------+
+                      |  Analysis JSON Datastores   |
+                      | - event_analysis/           | (OpenAI)
+                      | - event_analysis_open_source/ | (Open-Source)
+                      +-----------------------------+
+                                      |
+                                      ▼
 +--------------------------------------------------------------------+
-
-+--------------------------------v----------------------------------+
-|               Conversational Chat Workflow                         |
+|                  Unified Conversational Chat                         |
+|                       (chatbot.py)                                 |
 |                                                                    |
-|  [VideoChatbot] -> Loads analysis from event_analysis/*.json      |
-|        |                                                           |
-|        v                                                           |
-|  [Context Builder] -> Retrieves relevant summary, events & frames  |
-|        |             based on query (time/keyword)                 |
-|        v                                                           |
-|  [LLMClient] -> Sends compact context + history + query to LLM     |
-|        |                                                           |
-|        v                                                           |
-|  [History Manager] -> Saves Q&A to chat_history/*.json (per session)|
+| 1. [VideoChatbot] Loads analysis from the correct directory        |
+|    (auto-detects engine or uses user hint).                        |
+|                                                                    |
+| 2. [Context Builder] Retrieves query-relevant summary, events,     |
+|    and frame captions from the loaded JSON.                        |
+|                                                                    |
+| 3. [LLMClient] Sends compact context + history + query to LLM.     |
+|                                                                    |
+| 4. [History Manager] Saves Q&A log to chat_history/*.json.         |
 +--------------------------------------------------------------------+
 ```
 
-- **FastAPI Backend (`main.py`):** The central server that exposes endpoints for analyzing videos and chatting.
-- **Video Analyzer (`video_analyzer.py`):** Handles video loading and frame sampling. It orchestrates the analysis process by passing frame data to the `LLMProcessor`.
-- **LLM Processor (`process_llm_response.py`):** Contains the core AI logic. It captions individual frames and then performs a higher-level analysis on the complete timeline of captions to generate the final JSON report.
-- **LLM Client (`llm_api.py`):** A provider-agnostic client that can connect to either Azure OpenAI or public OpenAI APIs based on environment variables. This makes the system flexible and easy to reconfigure.
-- **Video Chatbot (`chatbot.py`):** Manages the conversational logic. It loads the pre-generated analysis, builds a focused context for each user query, manages conversation history, and generates responses.
-- **JSON Datastores:** The system uses the file system for persistence:
-    - `event_analysis/`: Stores the detailed analysis report for each video.
-    - `chat_history/`: Stores the conversation log for each user session, enabling multi-turn memory.
 
+### Open-Source Caption Generation (BLIP + YOLO)
+
+The open-source pipeline (`video_analyser_open_source.py`) uses a clever, two-model approach to generate high-fidelity captions without relying on a large language model:
+
+1. **Base Captioning with BLIP:** For a given frame, the **Salesforce/blip-image-captioning-base** model is used to generate a general, descriptive sentence (e.g., "a motorcycle on a city street").
+2. **Object Detection with YOLO:** Simultaneously, a **YOLOv8n** model processes the same frame to detect and count specific, relevant objects from the COCO dataset (e.g., `{"motorcycle": 1, "car": 2, "traffic light": 1}`).
+3. **Caption Boosting:** The system intelligently combines these two outputs. It checks which objects detected by YOLO were *not* mentioned in the generic BLIP caption and appends them to create a "boosted" caption. For example:
+    - **BLIP Caption:** "a motorcycle on a city street"
+    - **YOLO Detections:** `car`, `traffic light`
+    - **Final Boosted Caption:** "a motorcycle on a city street. Visible: car, traffic light."
+
+This technique significantly enhances the specificity and factual accuracy of the open-source analysis, making it a viable alternative to the proprietary LLM approach.
 
 ## 3. Tech Stack Justification
 
-- **Backend:** **Python** with **FastAPI**.
-    - **Python** was chosen for its unparalleled ecosystem of AI/ML libraries, including `opencv-python` for video processing and direct integration with LLM providers.
-    - **FastAPI** provides a modern, high-performance, asynchronous framework that is ideal for I/O-bound AI workloads. Its automatic generation of interactive API documentation (`/docs`) significantly speeds up development and testing.
-- **VLM API:** **OpenAI / Azure OpenAI**.
-    - The system is built using the OpenAI API for its state-of-the-art vision and language models (like GPT-4o), which are highly effective for both the granular task of frame captioning and the nuanced reasoning required for high-level event analysis.
-    - The custom `LLMClient` class was implemented to be **provider-agnostic**. It automatically detects credentials for Azure first, then falls back to OpenAI, making the system flexible and ready for future extension to other providers or open-source models without altering the core business logic.
+- **Backend:** **Python** with **FastAPI** for its high performance, async capabilities, and excellent AI/ML ecosystem support.
+- **Proprietary VLM API:** **OpenAI / Azure OpenAI** for state-of-the-art vision and reasoning, used as the high-performance baseline. The `LLMClient` provides a flexible, provider-agnostic interface.
+- **Open-Source VLM Stack:**
+    - **BLIP (`Salesforce/blip-image-captioning-base`):** Chosen for its strong performance as a dedicated image captioning model that is relatively lightweight.
+    - **YOLOv8n (`ultralytics`):** Selected for its exceptional speed and accuracy in real-time object detection, serving as the "eyes" for specific nouns in the scene.
 
 
 ## 4. Setup and Installation
@@ -79,96 +103,90 @@ The system is composed of two primary workflows: **Video Analysis** and **Conver
 **Prerequisites:**
 
 - Python 3.9+
-- An LLM API key from either Azure OpenAI or OpenAI.
+- PyTorch with CUDA support (recommended for open-source models).
+- An LLM API key (for the OpenAI pipeline).
 
-**1. Clone the Repository:**
+**1. Clone the Repository \& Install Dependencies:**
 
 ```bash
 git clone <your-repo-url>
 cd <your-repo-name>
-```
-
-**2. Install Dependencies:**
-
-```bash
 pip install -r requirements.txt
 ```
 
-*(Note: You will need to create a `requirements.txt` file containing `fastapi`, `uvicorn[standard]`, `openai`, `python-dotenv`, `opencv-python`, and `numpy`)*.
+*(Note: Create a `requirements.txt` file containing `fastapi`, `uvicorn[standard]`, `openai`, `python-dotenv`, `opencv-python`, `numpy`, `torch`, `transformers`, and `ultralytics`)*.
 
-**3. Configure Environment Variables:**
-Create a file named `.env` in the root directory of the project and populate it with your API credentials. The system will automatically detect which provider to use based on the variables present.
-
-*For Azure OpenAI:*
+**2. Configure Environment Variables:**
+Create a `.env` file in the root directory. Provide credentials for either Azure or OpenAI to enable the closed-source pipeline.
 
 ```env
+# For Azure OpenAI
 AZURE_OPENAI_API_KEY="YOUR_AZURE_API_KEY"
 AZURE_ENDPOINT_URL="YOUR_AZURE_ENDPOINT_URL"
 AZURE_API_VERSION="YOUR_API_VERSION"
 AZURE_DEPLOYMENT_NAME="YOUR_AZURE_DEPLOYMENT_ID"
-```
 
-*Or, for public OpenAI:*
-
-```env
+# Or, for public OpenAI
 OPENAI_API_KEY="sk-YOUR_OPENAI_API_KEY"
 OPENAI_MODEL="gpt-4o"
 ```
 
-**4. Run the Server:**
+**3. Run the Server:**
 
 ```bash
 python main.py
 ```
 
-The application will be available at `http://127.0.0.1:8000`. You can access the interactive API documentation at `http://127.0.0.1:8000/docs`.
+The API is available at `http://127.0.0.1:8000`. Interactive docs are at `http://127.0.0.1:8000/docs`.
 
 ## 5. Usage Instructions
 
-All interactions are done via the API endpoints. You can use the interactive `/docs` page or a tool like `curl` or Postman.
+### A) Closed-source (OpenAI/Azure) Flow
 
 **1. Analyse a Video:**
-First, you must analyze a video to generate its corresponding JSON knowledge base.
 
 - **Endpoint:** `POST /analyse-video`
-- **Example Request Body:**
+- **Body:**
 
 ```json
-{
-  "video_path": "eval_dataset/test_sample4.mp4",
-  "sampling_rate_seconds": 0.5
-}
+{ "video_path": "eval_dataset/test_sample4.mp4", "sampling_rate_seconds": 0.5 }
 ```
 
-- This will process the video and save its analysis to `event_analysis/test_sample4.json`.
+- This saves a detailed report to `event_analysis/test_sample4.json`.
 
-**2. Ask Questions about the Video:**
-Once a video is analyzed, you can start a conversation.
+
+### B) Open-source (BLIP + YOLO) Flow
+
+**1. Analyse a Video:**
+
+- **Endpoint:** `POST /analyse-video-open-source`
+- **Body:**
+
+```json
+{ "video_path": "eval_dataset/test_sample1.webm", "time_window_sec": 0.5, "samples_per_window": 2 }
+```
+
+- This saves a windowed report to `event_analysis_open_source/test_sample1.json`.
+
+
+### C) Chatting about Any Analyzed Video
 
 - **Endpoint:** `POST /chat`
-- **Example Request Body (First Question):**
+- **Body (Auto-detect engine):**
 
 ```json
-{
-  "session_id": "user_session_abc",
-  "video_name": "test_sample4.mp4",
-  "query": "Were there any anomalies in this video?"
-}
+{ "session_id": "user123", "video_name": "test_sample4.mp4", "query": "Were there any anomalies?" }
 ```
 
-- **Example Request Body (Follow-up Question):**
+- **Body (Specify open-source engine):**
 
 ```json
-{
-  "session_id": "user_session_abc",
-  "video_name": "test_sample4.mp4",
-  "query": "Tell me more about what happened at 00:00:15."
-}
+{ "session_id": "user123", "video_name": "test_sample1.webm", "query": "What objects were visible at 00:00:02?", "engine": "open_source" }
 ```
 
 
-**3. View or Clear Conversation History:**
+### D) Conversation History
 
-- **View History:** `GET /history/{session_id}`
-- **Clear History:** `DELETE /history/{session_id}`
+- **Get history:** `GET /history/{session_id}`
+- **Clear history:** `DELETE /history/{session_id}`
 

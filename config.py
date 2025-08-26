@@ -22,6 +22,7 @@ CAPTION_TEMPERATURE = float(os.getenv("CAPTION_TEMPERATURE", "0.1"))
 
 # Video analysis defaults
 DEFAULT_OUTPUT_DIR = os.getenv("DEFAULT_OUTPUT_DIR", r"event_analysis")
+DEFAULT_OUTPUT_DIR_OPEN_SOURCE = os.getenv("DEFAULT_OUTPUT_DIR_OPEN_SOURCE", r"event_analysis_open_source")
 DEFAULT_SAMPLING_SECONDS = float(os.getenv("DEFAULT_SAMPLING_SECONDS", "1.0"))
 
 # Chatbot retrieval / memory
